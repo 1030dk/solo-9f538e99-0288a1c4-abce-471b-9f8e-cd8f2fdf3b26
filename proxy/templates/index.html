@@ -48,6 +48,14 @@
   {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
 {% endwith %}
 
+{% if failure %}
+<div class="flash error" id="failure">
+  新会话接入失败：<code>{{ failure.time }}</code> 客户端 <code>{{ failure.client }}</code>
+  的首包已丢弃（目标接收器 {{ failure.target }}）。原因：{{ failure.error }}。
+  已有会话照常收发；会话号恢复可用后重新发送即可建立新会话。
+</div>
+{% endif %}
+
 <section>
   <h2>切换目标接收器</h2>
   <form method="post" action="{{ url_for('switch') }}">
@@ -73,13 +81,47 @@
   <div class="card" style="margin-top:10px">
     <div class="label">最近一次试传（{{ last_test.time }}）</div>
     <div>客户端 <code>{{ last_test.client }}</code> → 实际去向接收器
-      <b>{{ last_test.receiver or "?" }}</b>，报文 <code>{{ last_test.payload }}</code></div>
+      <b>{{ last_test.receiver or "?" }}</b>，报文 <code>{{ last_test.payload }}</code>
+      {% if last_test.session_id %}
+      ，会话 <a href="{{ url_for('index', session_id=last_test.session_id) }}#session-log">{{ last_test.session_id }}</a>
+      {% endif %}
+    </div>
     {% if last_test.ok %}
       <div class="result-ok">收到回包：<code>{{ last_test.reply }}</code>（RTT {{ last_test.rtt }}s）</div>
     {% else %}
       <div class="result-err">{{ last_test.error }}</div>
     {% endif %}
   </div>
+  {% endif %}
+</section>
+
+<section id="session-log">
+  <h2>按会话号查询日志</h2>
+  <form method="get" action="{{ url_for('index') }}#session-log">
+    <div class="row">
+      <label>会话号 <input name="session_id" type="number" min="1" step="1"
+        value="{{ query.session_id if query and query.session_id else '' }}" placeholder="正整数" style="width:120px"></label>
+      <button type="submit">查询</button>
+    </div>
+    <p class="hint">只列出属于该会话仍留存的日志。升级前的旧日志保留原编号但归属未知，不会并入任何会话的查询结果。会话关闭后日志仍可查询，直到日志被清理。</p>
+  </form>
+  {% if query and query.error %}
+    <div class="result-err">{{ query.error }}</div>
+  {% elif query %}
+    <div class="hint">会话 <b>{{ query.session_id }}</b> 共 {{ query.messages|length }} 条日志。</div>
+    {% if query.messages %}
+    <table>
+      <thead><tr><th>#</th><th>时间</th><th>客户端</th><th>会话</th><th>方向</th><th>接收器</th><th>报文内容</th><th>备注</th></tr></thead>
+      <tbody>
+        {% for m in query.messages %}
+        <tr><td>{{ m.id }}</td><td>{{ m.ts }}</td><td>{{ m.client }}</td><td>{{ m.session_id }}</td>
+          <td>{{ m.direction }}</td><td>{{ m.receiver }}</td><td>{{ m.payload }}</td><td>{{ m.note }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="hint">（该会话没有仍留存的日志，或日志已被清理）</div>
+    {% endif %}
   {% endif %}
 </section>
 
@@ -115,6 +157,18 @@ async function refresh() {
       `<td>${esc(m.direction)}</td><td>${esc(m.receiver)}</td><td>${esc(m.payload)}</td><td>${esc(m.note)}</td></tr>`);
     document.getElementById('messages').innerHTML =
       ms.join('') || '<tr><td colspan="8">（暂无日志）</td></tr>';
+    let banner = document.getElementById('failure');
+    if (s.failure) {
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'failure';
+        banner.className = 'flash error';
+        document.querySelector('h1').insertAdjacentElement('afterend', banner);
+      }
+      banner.textContent = `新会话接入失败：${s.failure.time} 客户端 ${s.failure.client} 的首包已丢弃（目标接收器 ${s.failure.target}）。原因：${s.failure.error}。已有会话照常收发；会话号恢复可用后重新发送即可建立新会话。`;
+    } else if (banner) {
+      banner.remove();
+    }
   } catch (e) { /* 下次再试 */ }
 }
 refresh();

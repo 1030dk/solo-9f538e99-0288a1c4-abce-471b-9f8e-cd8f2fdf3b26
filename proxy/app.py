@@ -10,8 +10,12 @@
   所以旧会话迟到的回包不可能落到同 IP:端口重建的新会话里；
 - 报文与回包原样透传，不做任何修改；
 - 当前目标保存在 SQLite，重启后保留；会话全在内存，重启即清空；
+- 会话号持久化在 SQLite：分配会话号时先落库再生效，重启或日志被清理后
+  已发出（并在首页显示过）的正整数会话号绝不再分配；分配失败则丢弃新会话
+  首包并在首页显示原因，已有会话不受影响，编号恢复后可重新试传；
+- 升级前的旧日志保留原会话号，但标记为“归属未知”，不会并入新会话的查询；
 - 切换目标时先落库再生效，保存失败则保留原目标；
-- Flask 网页可切换目标、发送试传报文、查看会话与报文日志（实际去向/回包）。
+- Flask 网页可切换目标、发送试传报文、按会话号查询日志、查看会话与报文日志。
 """
 
 import asyncio
@@ -38,6 +42,9 @@ UPSTREAM_PORT_MAX = int(os.environ.get("UPSTREAM_PORT_MAX", "29999"))
 # 保证旧会话迟到的回包不会被复用同端口的新会话收到。应大于接收器最大回包延迟。
 UPSTREAM_PORT_COOLDOWN = float(os.environ.get("UPSTREAM_PORT_COOLDOWN", "30"))
 LOG_KEEP = int(os.environ.get("LOG_KEEP", "1000"))
+# sessions 表只用于记录“编号已分配”的水位，运行期不依赖历史行；
+# 高水位另存在 settings.session_id_seq，因此历史行可清理，编号仍不会复用。
+SESSION_RECORD_KEEP = int(os.environ.get("SESSION_RECORD_KEEP", "1000"))
 
 RECEIVERS = {
     "A": (
@@ -72,9 +79,18 @@ def fmt_ts(ts: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ts)) + f".{int((ts % 1) * 1000):03d}"
 
 
-# ---------------- SQLite：目标持久化 + 报文日志 ----------------
+# ---------------- SQLite：目标持久化 + 会话号持久化 + 报文日志 ----------------
+SCHEMA_VERSION = 2
+
+
 class Store:
-    """线程安全的 SQLite 存取。目标(target)落库，重启后保留。"""
+    """线程安全的 SQLite 存取。目标(target)、会话号均落库，重启后保留。
+
+    会话号：sessions 表记录“已分配过的会话号”（sqlite_sequence 记最大已用号、
+    现存行记已分配号、allocate_session_id 在同一事务里把号顺延落库）。
+    因此即使代理退出前还没记下首条日志、或日志后来被清理，
+    只要号曾发出并在首页显示过，升级/重启后也不会再分配给别的会话。
+    """
 
     def __init__(self, path):
         directory = os.path.dirname(os.path.abspath(path))
@@ -82,11 +98,19 @@ class Store:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # 分配会话号写不进去时尽快失败，避免长时间阻塞 UDP 事件循环。
+        self._conn.execute("PRAGMA busy_timeout=300")
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS message_log (
+        self._conn.executescript(
+            """CREATE TABLE IF NOT EXISTS sessions (
+                   session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   created REAL NOT NULL,
+                   client TEXT NOT NULL DEFAULT '',
+                   receiver TEXT NOT NULL DEFAULT '',
+                   state TEXT NOT NULL DEFAULT 'open');
+               CREATE TABLE IF NOT EXISTS message_log (
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                    ts REAL NOT NULL,
                    client TEXT NOT NULL DEFAULT '',
@@ -94,8 +118,18 @@ class Store:
                    direction TEXT NOT NULL,
                    receiver TEXT NOT NULL DEFAULT '',
                    payload TEXT NOT NULL DEFAULT '',
-                   note TEXT NOT NULL DEFAULT '')"""
+                   note TEXT NOT NULL DEFAULT '',
+                   owner_known INTEGER NOT NULL DEFAULT 1)"""
         )
+        # 升级前的旧日志表没有 owner_known：补列并把既有行标为“归属未知”。
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(message_log)")}
+        if "owner_known" not in cols:
+            self._conn.execute(
+                "ALTER TABLE message_log ADD COLUMN owner_known INTEGER NOT NULL DEFAULT 1"
+            )
+            self._conn.execute(
+                "UPDATE message_log SET owner_known=0 WHERE direction NOT IN ('note','system')"
+            )
         self._conn.commit()
         row = self._conn.execute("SELECT value FROM settings WHERE key='target'").fetchone()
         if row and row[0] in RECEIVERS:
@@ -107,28 +141,138 @@ class Store:
             )
             self._conn.commit()
         self._inserts = 0
+        self._sid_high = self._load_session_high_water()
+
+    def _load_session_high_water(self):
+        """恢复已发出的最大会话号：settings 高水位、sessions 历史行、
+        sqlite_sequence、以及升级前归属未知的旧日志编号，取最大者。"""
+        high = 0
+        row = self._conn.execute(
+            "SELECT value FROM settings WHERE key='session_id_seq'"
+        ).fetchone()
+        if row:
+            try:
+                high = max(high, int(row[0]))
+            except ValueError:
+                pass
+        for sql in (
+            "SELECT MAX(session_id) FROM sessions",
+            "SELECT seq FROM sqlite_sequence WHERE name='sessions'",
+            "SELECT MAX(session_id) FROM message_log WHERE owner_known=0",
+        ):
+            try:
+                row = self._conn.execute(sql).fetchone()
+            except sqlite3.Error:
+                row = None
+            if row and row[0] is not None:
+                high = max(high, int(row[0]))
+        self._conn.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES('session_id_seq',?)", (str(high),)
+        )
+        self._conn.commit()
+        return high
 
     def get_target(self):
         with self._lock:
             return self._target
+
+    def _rollback_quietly(self):
+        """失败后清掉可能残留的隐式事务，避免后续 BEGIN 报“事务内开事务”。"""
+        try:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+        except sqlite3.Error:
+            pass
 
     def set_target(self, target):
         """先持久化，成功后才切换内存中的当前目标；失败则抛异常并保留原目标。"""
         if target not in RECEIVERS:
             raise ValueError(f"未知接收器: {target!r}")
         with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO settings(key,value) VALUES('target',?)", (target,)
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES('target',?)", (target,)
+                )
+                self._conn.commit()
+            except sqlite3.Error:
+                self._rollback_quietly()
+                raise
             self._target = target
 
-    def log(self, direction, client="", session_id=0, receiver="", payload="", note=""):
+    # ---- 会话号：持久分配 ----
+    def allocate_session_id(self, client="", receiver=""):
+        """在一个写事务里顺延并落库一个正整数会话号，提交成功才算分配成功。
+
+        事务里同时推进 settings.session_id_seq 高水位，因此即使随后立刻退出、
+        日志未落库、历史行后来被清理，这个号也不会再被分配。
+        失败（如库不可写）抛 sqlite3.Error，调用方不得使用任何编号。
+        """
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                # 高水位 = 内存/库内已有最大号（_load_session_high_water 已合并历史来源）。
+                row = self._conn.execute(
+                    "SELECT value FROM settings WHERE key='session_id_seq'"
+                ).fetchone()
+                used = self._sid_high
+                if row:
+                    try:
+                        used = max(used, int(row[0]))
+                    except ValueError:
+                        pass
+                sid = used + 1
+                self._conn.execute(
+                    "INSERT INTO sessions(session_id,created,client,receiver,state)"
+                    " VALUES(?,?,?,?,'opening')",
+                    (sid, time.time(), client, receiver),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings(key,value)"
+                    " VALUES('session_id_seq',?)", (str(sid),)
+                )
+                self._trim_session_records()
+                self._conn.commit()
+                self._sid_high = sid
+                return sid
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+    def _trim_session_records(self):
+        """调用方需持有事务：只保留最近 SESSION_RECORD_KEEP 条会话行。
+        编号高水位在 settings，删历史行不影响“编号不复用”。"""
+        if SESSION_RECORD_KEEP <= 0:
+            return
+        self._conn.execute(
+            "DELETE FROM sessions WHERE session_id < "
+            "(SELECT COALESCE(MIN(session_id),0) FROM "
+            "(SELECT session_id FROM sessions ORDER BY session_id DESC LIMIT ?))",
+            (SESSION_RECORD_KEEP,),
+        )
+
+    def finish_session(self, session_id, receiver=""):
+        """会话建立成功：记录它最终固定的接收器。失败不影响转发。"""
         try:
             with self._lock:
                 self._conn.execute(
-                    "INSERT INTO message_log(ts,client,session_id,direction,receiver,payload,note)"
-                    " VALUES(?,?,?,?,?,?,?)",
+                    "UPDATE sessions SET receiver=?,state='open' WHERE session_id=?",
+                    (receiver, session_id),
+                )
+                self._conn.commit()
+        except sqlite3.Error:
+            with self._lock:
+                self._rollback_quietly()
+
+    # ---- 日志 ----
+    def log(self, direction, client="", session_id=0, receiver="", payload="", note=""):
+        # owner_known：session_id>0 的会话报文、以及本进程写的事件/丢弃记录归当前归属；
+        # session_id 为空的一般事件（note）不属于任何会话，查询时永不并入。
+        try:
+            with self._lock:
+                self._conn.execute(
+                    "INSERT INTO message_log"
+                    "(ts,client,session_id,direction,receiver,payload,note,owner_known)"
+                    " VALUES(?,?,?,?,?,?,?,1)",
                     (time.time(), client, session_id, direction, receiver, payload, note),
                 )
                 self._conn.commit()
@@ -142,16 +286,30 @@ class Store:
                     )
                     self._conn.commit()
         except sqlite3.Error:
-            pass  # 日志失败绝不影响转发
+            with self._lock:
+                self._rollback_quietly()  # 日志失败绝不影响转发
 
     def recent_messages(self, limit=100):
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id,ts,client,session_id,direction,receiver,payload,note "
+                "SELECT id,ts,client,session_id,direction,receiver,payload,note,owner_known "
                 "FROM message_log ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        cols = ("id", "ts", "client", "session_id", "direction", "receiver", "payload", "note")
+        cols = ("id", "ts", "client", "session_id", "direction", "receiver", "payload",
+                "note", "owner_known")
+        return [dict(zip(cols, r)) for r in rows]
+
+    def messages_for_session(self, session_id, limit=500):
+        """按会话号查询该会话仍留存的日志；升级前归属未知的旧日志不并入。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id,ts,client,session_id,direction,receiver,payload,note,owner_known "
+                "FROM message_log WHERE session_id=? AND owner_known=1 ORDER BY id ASC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        cols = ("id", "ts", "client", "session_id", "direction", "receiver", "payload",
+                "note", "owner_known")
         return [dict(zip(cols, r)) for r in rows]
 
     def latest_receiver_for_client(self, client):
@@ -264,7 +422,8 @@ class ProxyState:
         self.client_transport = None
         self.sessions = {}  # client_addr -> Session（仅事件循环线程修改）
         self.lock = threading.RLock()
-        self.next_session_id = 1
+        # 最近一次“新会话首包被丢弃”的原因（首页显示）；None 表示编号可用。
+        self.last_failure = None
         self.ports = PortAllocator(UPSTREAM_PORT_MIN, UPSTREAM_PORT_MAX, UPSTREAM_PORT_COOLDOWN)
 
     async def start(self):
@@ -290,12 +449,28 @@ class ProxyState:
                 self._close_session(sess, "idle-timeout")
                 sess = None
             if sess is None:
-                # 建会话：固定到“当前”目标接收器
-                sess = Session(self.next_session_id, addr)
-                self.next_session_id += 1
+                # 建会话：先持久分配会话号；失败则丢弃首包，已有会话不受影响。
+                target = self.store.get_target()
+                client = fmt_addr(addr)
+                try:
+                    sid = self.store.allocate_session_id(client=client, receiver=target)
+                except sqlite3.Error as exc:
+                    reason = f"会话号分配失败：{exc}"
+                    self.store.log("event", client=client, receiver=target,
+                                   note=f"新会话首包已丢弃，{reason}")
+                    self.last_failure = {
+                        "time": fmt_ts(time.time()),
+                        "client": client,
+                        "target": target,
+                        "error": reason,
+                    }
+                    print(f"[proxy] {client} 新会话首包已丢弃，{reason}", flush=True)
+                    return
+                sess = Session(sid, addr)
+                self.last_failure = None
                 self.sessions[addr] = sess
                 sess.pending.append(data)
-                self.loop.create_task(self._open_session(sess))
+                self.loop.create_task(self._open_session(sess, target))
                 return
             sess.last_activity = now
             if sess.state == "opening":
@@ -303,8 +478,7 @@ class ProxyState:
                 return
         self._forward(sess, data)
 
-    async def _open_session(self, sess):
-        target = self.store.get_target()  # 建会话时固定接收器
+    async def _open_session(self, sess, target):
         host, port = RECEIVERS[target]
         client = fmt_addr(sess.client_addr)
         try:
@@ -337,6 +511,7 @@ class ProxyState:
                 sess.state = "open"
                 proto.session = sess
                 pending, sess.pending = sess.pending, []
+            self.store.finish_session(sess.id, target)
             self.store.log("event", client=client, session_id=sess.id, receiver=target,
                            note=f"会话建立，固定到接收器 {target}（上游端口 {upstream_port}）")
             for data in pending:
@@ -349,16 +524,17 @@ class ProxyState:
     def _forward(self, sess, data):
         with self.lock:
             if sess.closed or sess.transport is None:
-                return
+                return False
             sess.last_activity = time.monotonic()
         try:
             sess.transport.sendto(data)  # 已 connect，原样发往该会话的接收器
         except Exception as exc:
             self.store.log("event", client=fmt_addr(sess.client_addr), session_id=sess.id,
                            note=f"转发失败: {exc}")
-            return
+            return True
         self.store.log("c2r", client=fmt_addr(sess.client_addr), session_id=sess.id,
                        receiver=sess.receiver_name, payload=preview(data))
+        return True
 
     # ---- 接收器方向 ----
     def on_upstream_datagram(self, sess, data):
@@ -449,7 +625,13 @@ DIRECTION_LABELS = {
 def _format_message(m):
     m = dict(m)
     m["ts"] = fmt_ts(m["ts"])
-    m["direction"] = DIRECTION_LABELS.get(m["direction"], m["direction"])
+    m["owner_known"] = bool(m.get("owner_known", 0))
+    label = DIRECTION_LABELS.get(m["direction"], m["direction"])
+    m["direction"] = label
+    if m["direction"] in ("事件", "丢弃") and not m["session_id"]:
+        m["note"] = (m["note"] + " " if m["note"] else "") + "[不属于任何会话]"
+    elif not m["owner_known"]:
+        m["note"] = (m["note"] + " " if m["note"] else "") + "[升级前日志·归属未知]"
     return m
 
 
@@ -457,6 +639,20 @@ def _format_message(m):
 def index():
     with _last_test_lock:
         lt = dict(_last_test) if _last_test else None
+    query_s = request.args.get("session_id", "").strip()
+    query = None
+    if query_s:
+        try:
+            query = {"session_id": int(query_s), "messages": [], "error": ""}
+            if query["session_id"] > 0:
+                query["messages"] = [
+                    _format_message(m)
+                    for m in store.messages_for_session(query["session_id"])
+                ]
+            else:
+                query["error"] = "会话号必须是正整数"
+        except ValueError:
+            query = {"session_id": query_s, "messages": [], "error": "会话号必须是正整数"}
     return render_template(
         "index.html",
         target=store.get_target(),
@@ -464,6 +660,8 @@ def index():
         idle_timeout=SESSION_IDLE_TIMEOUT,
         udp_listen_port=UDP_LISTEN_PORT,
         last_test=lt,
+        failure=state.last_failure,
+        query=query,
     )
 
 
@@ -478,6 +676,7 @@ def api_state():
         "sessions": state.snapshot_sessions(),
         "messages": [_format_message(m) for m in store.recent_messages(100)],
         "last_test": lt,
+        "failure": state.last_failure,
     })
 
 
@@ -522,7 +721,8 @@ def run_test(payload, delay_s, client_port_s, wait_s):
         pass
     data = wire.encode()
     result = {"time": fmt_ts(time.time()), "payload": wire, "ok": False,
-              "reply": "", "error": "", "rtt": None, "client": "", "receiver": None}
+              "reply": "", "error": "", "rtt": None, "client": "", "receiver": None,
+              "session_id": None}
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -547,6 +747,14 @@ def run_test(payload, delay_s, client_port_s, wait_s):
     time.sleep(0.05)  # 等代理把日志落库
     if result["client"]:
         result["receiver"] = store.latest_receiver_for_client(result["client"])
+        # 这次试传属于哪个会话：取该客户端最新一条“客户端→接收器”日志的会话号。
+        for m in store.recent_messages(100):
+            if m["client"] == result["client"] and m["direction"] == "c2r":
+                result["session_id"] = m["session_id"]
+                break
+        if not result["ok"] and state.last_failure \
+                and state.last_failure.get("client") == result["client"]:
+            result["error"] = f"{state.last_failure['error']}（首包已丢弃）"
     return result
 
 
